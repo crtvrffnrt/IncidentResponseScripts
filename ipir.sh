@@ -1,300 +1,512 @@
 #!/bin/bash
-# ipir.sh - ASCII-safe IP-IR tool
+# IP reputation and infrastructure enrichment.
 
-export LANG="${LANG:-C.UTF-8}"
-export LC_ALL="${LC_ALL:-C.UTF-8}"
-
-# --- Configuration & Dependencies ---
-API_KEY_FILE="/root/dev/ir/apikeys.txt"
-[[ -f "$API_KEY_FILE" ]] && source "$API_KEY_FILE"
-
-for cmd in jq dig curl sort grep whois; do
-    if ! command -v "$cmd" &> /dev/null; then
-        echo "Error: Dependency '$cmd' missing. Install it to proceed."
-        exit 1
-    fi
-done
-
-# --- ANSI Futuristic Colors & Symbols ---
-R='\033[0;31m'; LR='\033[1;31m'
-G='\033[0;32m'; LG='\033[1;32m'
-Y='\033[0;33m'; LY='\033[1;33m'
-B='\033[0;34m'; LB='\033[1;34m'
-M='\033[0;35m'; LM='\033[1;35m'
-C='\033[0;36m'; LC='\033[1;36m'
-W='\033[1;37m'; D='\033[2m'; NC='\033[0m'
-BOLD='\033[1m'
-
-# Universal Symbols (ASCII-safe)
-SYM_INFO="[i]"; SYM_WARN="[!]"; SYM_ERR="[X]"; SYM_OK="[V]"; SYM_SCAN="[*]"; SYM_SHIELD="[S]"
-SYM_LOC="[L]"; SYM_NET="[N]"; SYM_VPN="(V)"; SYM_TOR="(T)"; SYM_PROXY="(P)"
-SYM_MOB="(m)"; SYM_DC="(D)"; SYM_TIME="[t]"; SYM_FILE="[f]"; SYM_WEB="[w]"
-
-# --- Utility Functions ---
-log_verbose() { [[ "$VERBOSE" == true ]] && echo -e "${M}[V]${NC} $1"; }
-log_stat() { printf "  ${D}%-22s${NC} : %b\n" "$1" "$2"; }
-draw_sep() { printf "  %s%s%s\n" "${D}" "----------------------------------------------------------------------------" "${NC}"; }
-log_header() { echo -e "\n${LM}${SYM_SCAN}  $1 ${NC}"; draw_sep; }
-
-draw_traffic_light() {
-    local score=$1
-    local r_char="!"; local y_char="!"; local g_char="!"
-    local r_clr="${D}"; local y_clr="${D}"; local g_clr="${D}"
-    local msg=""
-
-    if [[ $score -ge 600 ]]; then
-        r_clr="${LR}"; r_char="!"; msg="${LR}MALICIOUS${NC}"
-    elif [[ $score -ge 200 ]]; then
-        y_clr="${LY}"; y_char="!"; msg="${LY}SUSPICIOUS${NC}"
-    else
-        g_clr="${LG}"; g_char="!"; msg="${LG}CLEAN${NC}"
-    fi
-
-    echo -e "\n  ${BOLD}FINAL ASSESSMENT${NC}"
-    echo -e "  ${D}+-------------------+${NC}"
-    echo -e "  ${D}|${NC} ${r_clr}${r_char}${NC} ${D}|${NC}  ${D}Score :${NC} ${W}${score}${NC}"
-    echo -e "  ${D}|${NC} ${y_clr}${y_char}${NC} ${D}|${NC}  ${D}State :${NC} ${msg}"
-    echo -e "  ${D}|${NC} ${g_clr}${g_char}${NC} ${D}|${NC}"
-    echo -e "  ${D}+-------------------+${NC}\n"
-}
-
-# --- Initialization ---
-VERBOSE=false; LIST_MODE=false; IP_LIST=(); TARGET=""
-RESULTS_FILE=$(mktemp)
-
-show_help() {
-    echo -e "${LC}${SYM_SCAN} IP-IR${NC}"
-    echo -e "${D}Usage:${NC} $0 [options] <IP|Domain|URL|Hash|File>"
-    echo -e ""
-    echo -e "${LC}Options:${NC}"
-    echo -e "  -v, --verbose    Expose raw API metrics & debugging"
-    echo -e "  -l <file>        Batch process IPs from a file (Ultra-Parallel)"
-    echo -e "  -h, --help       Show this interface"
-    echo -e ""
-    exit 0
-}
-
-# Check for File Hash
-check_hash() {
-    local input=$1
-    local hashtype=""
-    if [[ $input =~ ^[0-9a-fA-F]{32}$ ]]; then hashtype="md5"
-    elif [[ $input =~ ^[0-9a-fA-F]{40}$ ]]; then hashtype="SHA1"
-    elif [[ $input =~ ^[0-9a-fA-F]{64}$ ]]; then hashtype="SHA256"; fi
-
-    if [[ -n "$hashtype" ]]; then
-        echo -e "${LM}${SYM_FILE} Hash Detected: ${W}${input}${NC} (${hashtype})"
-        if [[ -f "/root/Tools/IncidentResponseScripts/mal.sh" ]]; then
-            /usr/bin/bash /root/Tools/IncidentResponseScripts/mal.sh "$input"
-        else
-            echo -e "${LR}${SYM_ERR} mal.sh not found. VT Lookup:${NC}"
-            curl -s -H "x-apikey: $vtapi" "https://www.virustotal.com/api/v3/files/$input" | jq -r '.data.attributes.last_analysis_stats'
-        fi
-        exit 0
-    fi
-}
-
-while [[ "$#" -gt 0 ]]; do
-    case $1 in
-        -v|--verbose) VERBOSE=true ;;
-        -l) LIST_MODE=true; shift; [[ -f "$1" ]] && mapfile -t IP_LIST < <(grep -E -o "([0-9]{1,3}\.){3}[0-9]{1,3}" "$1" | sort -u) || { echo "File not found"; exit 1; } ;;
-        -h|--help) show_help ;;
-        *) [[ -z "$TARGET" ]] && TARGET="$1" ;;
-    esac
-    shift
-done
-
-[[ -z "$TARGET" && "$LIST_MODE" == false ]] && show_help
-[[ -n "$TARGET" ]] && check_hash "$TARGET"
-
-# --- Core Investigation Logic ---
-investigate_ip() {
-    local target_input=$1
-    local ip=""
-    local ioctype=""
-
-    if [[ $target_input =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        ip=$target_input; ioctype="ipv4"
-    elif [[ $target_input =~ ^([0-9a-fA-F]{1,4}:){1,7}[0-9a-fA-F]{1,4}$ || $target_input =~ "::" ]]; then
-        ip=$target_input; ioctype="ipv6"
-    else
-        local domain
-        domain=$(echo "$target_input" | sed -e 's|^[^/]*//||' -e 's|/.*$||' -e 's|:.*$||')
-        ip=$(dig +short A "${domain}" | head -n 1)
-        [[ -z "$ip" ]] && { ip=$(dig +short AAAA "${domain}" | head -n 1); ioctype="ipv6"; } || ioctype="ipv4"
-        [[ -z "$ip" ]] && return 1
-    fi
-
-    local score=0
-    local is_vpn=false; local is_tor=false; local is_proxy=false; local is_datacenter=false; local is_mobile=false
-    local country="N/A"; local asn="N/A"; local org="N/A"
-    local fraud_score=0; local abuse_conf=0; local vt_mal=0; local kasp_zone="Unknown"
-    local otx_pulses=0; local crowdsec_rep="safe"; local threatfox_conf=0; local hybrid_matches=0
-
-    local ipinfo_res
-    ipinfo_res=$(curl -s --max-time 10 "https://ipinfo.io/$ip?token=$ipinfoapi")
-    country=$(echo "$ipinfo_res" | jq -r '.country // "N/A"')
-    asn=$(echo "$ipinfo_res" | jq -r '.org // "N/A"')
-    org=$(whois "$ip" | grep -iE "OrgName|org-name|organisation|netname" | head -n 1 | awk -F: '{print $2}' | sed 's/^[ \t]*//')
-
-    local ipq_res
-    ipq_res=$(curl -s --max-time 10 "https://ipqualityscore.com/api/json/ip/$ipqapi/$ip?strictness=1&allow_public_access_points=true&fast=true&lighter_penalties=true&mobile=true")
-    [[ $(echo "$ipq_res" | jq -r '.active_vpn // false') == "true" ]] && is_vpn=true
-    [[ $(echo "$ipq_res" | jq -r '.active_tor // false') == "true" ]] && is_tor=true
-    [[ $(echo "$ipq_res" | jq -r '.proxy // false') == "true" ]] && is_proxy=true
-    [[ $(echo "$ipq_res" | jq -r '.mobile // false') == "true" ]] && is_mobile=true
-    fraud_score=$(echo "$ipq_res" | jq -r '.fraud_score // 0')
-    ((score += fraud_score))
-
-    local pc_res
-    pc_res=$(curl -s --max-time 10 "https://proxycheck.io/v2/$ip?vpn=1&asn=1")
-    [[ $(echo "$pc_res" | jq -r --arg ip "$ip" '.[$ip].proxy // "no"') == "yes" ]] && is_proxy=true
-    [[ $(echo "$pc_res" | jq -r --arg ip "$ip" '.[$ip].type // ""') == "VPN" ]] && is_vpn=true
-
-    local ipis_res
-    ipis_res=$(curl -s --max-time 10 "https://api.ipapi.is/?ip=$ip&key=$ipapisisapi")
-    [[ $(echo "$ipis_res" | jq -r '.is_vpn // false') == "true" ]] && is_vpn=true
-    [[ $(echo "$ipis_res" | jq -r '.is_datacenter // false') == "true" ]] && is_datacenter=true
-
-    local abuse_res
-    abuse_res=$(curl -s --max-time 10 -G https://api.abuseipdb.com/api/v2/check --data-urlencode ipAddress="$ip" -H "Key: $abuseapi" -H "Accept: application/json")
-    abuse_conf=$(echo "$abuse_res" | jq -r '.data.abuseConfidenceScore // 0')
-    ((score += abuse_conf * 4))
-
-    local vt_res
-    vt_res=$(curl -s --max-time 10 -H "x-apikey: $vtapi" "https://www.virustotal.com/api/v3/ip_addresses/$ip")
-    vt_mal=$(echo "$vt_res" | jq -r '.data.attributes.last_analysis_stats.malicious // 0')
-    ((score += vt_mal * 150))
-
-    otx_pulses=$(curl -s --max-time 10 -H "X-OTX-API-KEY: $otxapi" "https://otx.alienvault.com/api/v1/indicators/IPv4/$ip" | jq -r '.pulse_info.count // 0')
-    ((score += otx_pulses * 50))
-
-    kasp_zone=$(curl -s --max-time 10 -H "x-api-key: $kasperskyapi" "https://opentip.kaspersky.com/api/v1/search/ip?request=$ip" | jq -r '.Zone // "Unknown"')
-    [[ "$kasp_zone" == "Red" ]] && ((score += 500))
-    [[ "$kasp_zone" == "Orange" ]] && ((score += 200))
-
-    crowdsec_rep=$(curl -s --max-time 10 -H "x-api-key: $crowdsecapi" "https://cti.api.crowdsec.net/v2/smoke/$ip" | jq -r '.reputation // "safe"')
-    [[ "$crowdsec_rep" == "malicious" ]] && ((score += 400))
-
-    threatfox_conf=$(curl -s --max-time 10 -X POST https://threatfox-api.abuse.ch/api/v1/ -d "{ \"query\": \"search_ioc\", \"search_term\": \"$ip\" }" | jq -r '.data[0].confidence_level // 0')
-    ((score += threatfox_conf * 3))
-
-    hybrid_matches=$(curl -s --max-time 10 -H "api-key: $hybridapi" -H "accept: application/json" -d "host=$ip" "https://www.hybrid-analysis.com/api/v2/search/terms" | jq -r '.count // 0')
-    ((score += hybrid_matches * 100))
-
-    local urlhaus_hit
-    urlhaus_hit=$(curl -s --max-time 5 https://urlhaus.abuse.ch/downloads/csv_online/ | grep -q "$ip" && echo "true" || echo "false")
-    [[ "$urlhaus_hit" == "true" ]] && ((score += 400))
-
-    local shodan_res
-    shodan_res=$(curl -s --max-time 10 "https://api.shodan.io/shodan/host/$ip?key=$shdapi")
-    local sh_tags
-    sh_tags=$(echo "$shodan_res" | jq -r '.tags // [] | join(",")')
-    [[ "$sh_tags" == *"vpn"* ]] && is_vpn=true
-    [[ "$sh_tags" == *"tor"* ]] && is_tor=true
-
-    local is_ms
-    is_ms=$(curl -s --max-time 5 "https://www.azurespeed.com/api/ipAddress?ipOrDomain=$ip" | jq '. | length')
-    [[ $is_ms -gt 0 ]] && ((score -= 300))
-
-    local bl_count=0
-    local bl_urls=("https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt" "https://www.binarydefense.com/banlist.txt")
-    for url in "${bl_urls[@]}"; do
-        if curl -s --max-time 3 "$url" | grep -q "$ip"; then ((bl_count++)); fi
-    done
-    ((score += bl_count * 500))
-
-    if [[ "$LIST_MODE" == false ]]; then
-        echo -e "\n${LC}${SYM_INFO} Investigation: ${W}${ip}${NC} ${D}[${ioctype}]${NC}"
-        log_stat "${SYM_LOC} Geolocation" "${LB}${country}${NC} | ${D}${asn}${NC}"
-        log_stat "${SYM_NET} Organization" "${W}${org:-N/A}${NC}"
-
-        local infra_str=""
-        [[ "$is_vpn" == "true" ]] && infra_str+="${LY}${SYM_VPN} VPN ${NC}"
-        [[ "$is_proxy" == "true" ]] && infra_str+="${LM}${SYM_PROXY} PROXY ${NC}"
-        [[ "$is_tor" == "true" ]] && infra_str+="${LR}${SYM_TOR} TOR ${NC}"
-        [[ "$is_datacenter" == "true" ]] && infra_str+="${LB}${SYM_DC} DC ${NC}"
-        [[ "$is_mobile" == "true" ]] && infra_str+="${LC}${SYM_MOB} MOB ${NC}"
-        [[ $is_ms -gt 0 ]] && infra_str+="${LG}${SYM_SHIELD} AZURE ${NC}"
-        [[ -z "$infra_str" ]] && infra_str="${G}${SYM_OK} Resi/Unknown${NC}"
-        log_stat "${SYM_SHIELD} Infrastructure" "$infra_str"
-
-        local threat_str=""
-        [[ $fraud_score -gt 50 ]] && threat_str+="${LR}Fraud:${fraud_score} ${NC}"
-        [[ $abuse_conf -gt 20 ]] && threat_str+="${LR}Abuse:${abuse_conf}% ${NC}"
-        [[ $vt_mal -gt 0 ]] && threat_str+="${LR}VT:${vt_mal} ${NC}"
-        [[ $otx_pulses -gt 0 ]] && threat_str+="${LY}OTX:${otx_pulses} ${NC}"
-        [[ "$crowdsec_rep" != "safe" ]] && threat_str+="${LR}CrowdSec:${crowdsec_rep} ${NC}"
-        [[ $threatfox_conf -gt 0 ]] && threat_str+="${LR}ThreatFox:${threatfox_conf} ${NC}"
-        [[ $hybrid_matches -gt 0 ]] && threat_str+="${LR}Hybrid:${hybrid_matches} ${NC}"
-        [[ "$kasp_zone" != "Unknown" && "$kasp_zone" != "Green" ]] && threat_str+="${LR}Kasp:${kasp_zone} ${NC}"
-        [[ $bl_count -gt 0 ]] && threat_str+="${LR}Blacklisted:${bl_count} ${NC}"
-        [[ -z "$threat_str" ]] && threat_str="${G}${SYM_OK} No Major Hits${NC}"
-        log_stat "${SYM_ERR} Threat Intel" "$threat_str"
-
-        local hostnames
-        hostnames=$(echo "$shodan_res" | jq -r '.hostnames // [] | join(", ")')
-        [[ -z "$hostnames" ]] && command -v dnsx &> /dev/null && hostnames=$(dnsx -silent -resp-only -ptr "$ip")
-        [[ -n "$hostnames" ]] && log_stat "${SYM_WEB} Hostnames" "${LC}${hostnames}${NC}"
-
-        draw_traffic_light "$score"
-
-        if [[ $score -ge 1200 && $abuse_conf -gt 50 ]]; then
-            log_verbose "Reporting $ip to AbuseIPDB..."
-            curl -s -o /dev/null "https://api.abuseipdb.com/api/v2/report" --data-urlencode ip="$ip" -d categories=15 --data-urlencode "comment=Sentinel Prime Report: High risk score ($score)" -H "Key: $abuseapi" -H "Accept: application/json"
-        fi
-    fi
-
-    echo "$score|$ip|$country|$is_vpn|$is_proxy|$is_tor|$is_mobile|$is_datacenter|$asn" >> "$RESULTS_FILE"
-}
-
-# --- Main Logic ---
-echo -e "${LM}$(cat << "EOF"
-██╗██████╗     ██╗██████╗ 
-██║██╔══██╗    ██║██╔══██╗
-██║██████╔╝    ██║██████╔╝
-██║██╔═══╝     ██║██╔══██╗
-██║██║         ██║██║  ██║
-╚═╝╚═╝         ╚═╝╚═╝  ╚═╝
-╔══════════════════════════════╗
-║                              ║
-║ IP-based   Incident Response ║
-║                              ║
-╚══════════════════════════════╝
-EOF
-)${NC}  ${D}Author: Patrick Binder${NC}"
-
-if [[ "$LIST_MODE" == true ]]; then
-    log_header "Ultra-Parallel Batch Analysis: ${#IP_LIST[@]} Targets"
-    for ip_entry in "${IP_LIST[@]}"; do
-        investigate_ip "$ip_entry" > /dev/null &
-    done
-
-    echo -ne "  ${D}Crunching data... ${NC}"
-    while [[ $(jobs -r | wc -l) -gt 0 ]]; do
-        echo -ne "${LC}${SYM_TIME} ${NC}"
-        sleep 0.5
-    done
-    echo -e "${LG}${SYM_OK} Complete${NC}"
-
-    log_header "Risk Assessment Matrix (Sorted by Risk Index)"
-    mapfile -t sorted_results < <(sort -rn -t'|' -k1 "$RESULTS_FILE")
-
-    printf "  ${BOLD}%-6s %-16s %-4s %-10s %-15s${NC}\n" "Score" "IP Address" "LOC" "Infra" "Provider Status"
-    draw_sep
-    for line in "${sorted_results[@]}"; do
-        (
-            IFS='|' read -r r_score r_ip r_loc r_vpn r_proxy r_tor r_mobile r_dc r_asn <<< "$line"
-            r_clr="${LG}"; [[ $r_score -ge 200 ]] && r_clr="${LY}"; [[ $r_score -ge 600 ]] && r_clr="${LR}"
-            r_infra=""; [[ "$r_vpn" == "true" ]] && r_infra+="V"; [[ "$r_proxy" == "true" ]] && r_infra+="P"; [[ "$r_tor" == "true" ]] && r_infra+="T"; [[ "$r_mobile" == "true" ]] && r_infra+="m"; [[ "$r_dc" == "true" ]] && r_infra+="D"; [[ -z "$r_infra" ]] && r_infra="-"
-            r_status="CLEAN"; [[ $r_score -ge 200 ]] && r_status="SUSP"; [[ $r_score -ge 600 ]] && r_status="MALIC"
-            r_asn_short=$(echo "$r_asn" | cut -c 1-15)
-            printf "  ${r_clr}%-6d %-16s %-4s %-10s %-15s${NC}\n" "$r_score" "$r_ip" "$r_loc" "$r_infra" "$r_asn_short ($r_status)"
-        )
-    done
-else
-    investigate_ip "$TARGET"
+# Keep credentials out of tracing and pass only the keys this script uses.
+set +x
+key_file=${IPIR_API_KEY_FILE:-$HOME/Tools/apikeys.txt}
+if [[ -z ${IPIR_API_KEY_FILE:-} && ! -r $key_file ]]; then
+    key_file=/root/dev/ir/apikeys.txt
 fi
+if [[ -r $key_file ]]; then
+    # shellcheck disable=SC1090
+    source "$key_file"
+fi
+export ipinfoapi ipqapi ipapisisapi abuseapi vtapi vtapi2 otxapi kasperskyapi
+export crowdsecapi threatfoxapi hybridapi shdapi SHODAN_API_KEY
 
-rm -f "$RESULTS_FILE"
-echo -e "\n${D}${SYM_SCAN} Audit completed successfully.${NC}"
+exec python3 - "$0" "$@" <<'PY'
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from http.client import HTTPException
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+class SourceError(Exception):
+    pass
+
+
+class HTTPFailure(SourceError):
+    def __init__(self, status):
+        self.status = status
+        reason = {401: "authentication rejected", 403: "access denied",
+                  429: "rate limited"}.get(status)
+        super().__init__(f"HTTP {status}" + (f" ({reason})" if reason else ""))
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        # Never forward a provider key to a redirected endpoint.
+        return None
+
+
+def request(url, *, headers=None, form=None, payload=None, text=False):
+    request_headers = {"Accept": "application/json", "User-Agent": "ipir/1.0"}
+    request_headers.update(headers or {})
+    body = None
+    if form is not None:
+        body = urlencode(form).encode()
+        request_headers["Content-Type"] = "application/x-www-form-urlencoded"
+    if payload is not None:
+        body = json.dumps(payload).encode()
+        request_headers["Content-Type"] = "application/json"
+
+    try:
+        req = Request(url, data=body, headers=request_headers)
+        with build_opener(NoRedirect).open(req, timeout=8) as response:
+            data = response.read(16 * 1024 * 1024 + 1)
+    except HTTPError as exc:
+        exc.close()
+        raise HTTPFailure(exc.code) from None
+    except (HTTPException, OSError, URLError) as exc:
+        # Some transport errors contain the full URL, including credentials.
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, ConnectionRefusedError):
+            raise SourceError("connection refused") from None
+        if isinstance(reason, TimeoutError):
+            raise SourceError("request timed out") from None
+        raise SourceError("connection failed") from None
+    if len(data) > 16 * 1024 * 1024:
+        raise SourceError("response too large")
+    try:
+        return data.decode() if text else json.loads(data)
+    except (ValueError, UnicodeError):
+        raise SourceError("invalid response") from None
+
+
+def key(name, alternate=None):
+    value = os.getenv(name) or (os.getenv(alternate) if alternate else None)
+    if not value:
+        raise SourceError(f"missing credential ({name})")
+    return value
+
+
+def query(url, **params):
+    return url + "?" + urlencode(params)
+
+
+def metric(value, maximum=None):
+    if type(value) is not int or value < 0 or (maximum is not None and value > maximum):
+        raise SourceError("invalid metric")
+    return value
+
+
+@dataclass
+class Finding:
+    points: int = 0
+    evidence: str = ""
+    flags: tuple = ()
+    country: str = ""
+    network: str = ""
+    hostnames: tuple = ()
+
+
+def flags_from(data, fields):
+    return tuple(label for field, label in fields.items() if data.get(field) is True)
+
+
+def ipinfo(ip):
+    result = request(f"https://ipinfo.io/{ip}/json",
+                     headers={"Authorization": "Bearer " + key("ipinfoapi")})
+    if ipaddress.ip_address(result["ip"]) != ipaddress.ip_address(ip):
+        raise SourceError("address mismatch")
+    return Finding(country=result.get("country", ""), network=result.get("org", ""))
+
+
+def ipqualityscore(ip):
+    token = quote(key("ipqapi"), safe="")
+    url = query(f"https://www.ipqualityscore.com/api/json/ip/{token}/{ip}",
+                strictness=1, allow_public_access_points="true", fast="true",
+                lighter_penalties="true")
+    result = request(url)
+    if result.get("success") is not True:
+        raise SourceError("provider rejected lookup")
+    score = result["fraud_score"]
+    if type(score) not in (int, float) or not 0 <= score <= 100:
+        raise SourceError("invalid fraud score")
+    flags = flags_from(result, {"active_vpn": "VPN", "active_tor": "Tor",
+                                "proxy": "Proxy"})
+    return Finding(round(score), f"IPQS {score:g}", flags)
+
+
+def proxycheck(ip):
+    result = request(query(f"https://proxycheck.io/v2/{ip}", vpn=1, asn=1))
+    if result.get("status") not in {"ok", "warning"}:
+        raise SourceError("provider rejected lookup")
+    match = next((data for address, data in result.items()
+                  if parse_ip(address) == ip), {})
+    if match.get("proxy") not in {"yes", "no"}:
+        raise SourceError("missing proxy status")
+    flags = []
+    if match["proxy"] == "yes":
+        flags.append("Proxy")
+    if match.get("type") == "VPN":
+        flags.append("VPN")
+    return Finding(flags=tuple(flags))
+
+
+def ipapi(ip):
+    result = request(query("https://api.ipapi.is/", q=ip, key=key("ipapisisapi")))
+    if "error" in result or parse_ip(result["ip"]) != ip:
+        raise SourceError("provider rejected lookup")
+    flags = flags_from(result, {"is_vpn": "VPN", "is_datacenter": "DC"})
+    return Finding(flags=flags)
+
+
+def abuseipdb(ip):
+    result = request(query("https://api.abuseipdb.com/api/v2/check", ipAddress=ip),
+                     headers={"Key": key("abuseapi")})["data"]
+    score = metric(result["abuseConfidenceScore"], 100)
+    return Finding(score * 4, f"AbuseIPDB {score}%")
+
+
+def virustotal(ip, token):
+    try:
+        result = request(f"https://www.virustotal.com/api/v3/ip_addresses/{ip}",
+                         headers={"x-apikey": token})
+    except HTTPFailure as exc:
+        if exc.status == 404:
+            return Finding(evidence="VT unlisted")
+        raise
+    stats = result["data"]["attributes"]["last_analysis_stats"]
+    score = metric(stats["malicious"])
+    return Finding(score * 150, f"VT {score}")
+
+
+def otx(ip):
+    family = "IPv6" if ":" in ip else "IPv4"
+    result = request(f"https://otx.alienvault.com/api/v1/indicators/{family}/{ip}/general",
+                     headers={"X-OTX-API-KEY": key("otxapi")})
+    count = metric(result["pulse_info"]["count"])
+    return Finding(count * 50, f"OTX {count}")
+
+
+def kaspersky(ip):
+    url = query("https://opentip.kaspersky.com/api/v1/search/ip", request=ip)
+    result = request(url, headers={"x-api-key": key("kasperskyapi")})
+    zone = result["Zone"]
+    return Finding({"Red": 500, "Orange": 200}.get(zone, 0), f"Kaspersky {zone}")
+
+
+def crowdsec(ip):
+    try:
+        result = request(f"https://cti.api.crowdsec.net/v2/smoke/{ip}",
+                         headers={"x-api-key": key("crowdsecapi")})
+    except HTTPFailure as exc:
+        if exc.status == 404:
+            return Finding(evidence="CrowdSec unlisted")
+        raise
+    reputation = result["reputation"]
+    return Finding(400 if reputation == "malicious" else 0, f"CrowdSec {reputation}")
+
+
+def threatfox(ip):
+    result = request("https://threatfox-api.abuse.ch/api/v1/",
+                     headers={"Auth-Key": key("threatfoxapi")},
+                     payload={"query": "search_ioc", "search_term": ip})
+    status = result["query_status"]
+    if status == "no_result":
+        return Finding(evidence="ThreatFox 0")
+    if status != "ok":
+        raise SourceError("provider rejected lookup")
+    # ThreatFox may return IP:port IOCs. Compare the host, including IPv6.
+    hits = [metric(item["confidence_level"], 100) for item in result["data"]
+            if parse_ip(item["ioc"]) == ip]
+    score = max(hits, default=0)
+    return Finding(score * 3, f"ThreatFox {score}%")
+
+
+def hybrid(ip):
+    result = request("https://hybrid-analysis.com/api/v2/search/terms",
+                     headers={"api-key": key("hybridapi"), "User-Agent": "Falcon Sandbox"},
+                     form={"host": ip})
+    count = metric(result["count"])
+    return Finding(count * 100, f"Hybrid {count}")
+
+
+def urlhaus(ip):
+    result = request("https://urlhaus-api.abuse.ch/v1/host/",
+                     headers={"Auth-Key": key("threatfoxapi")}, form={"host": ip})
+    status = result["query_status"]
+    if status == "no_results":
+        return Finding(evidence="URLhaus 0 online")
+    if status != "ok":
+        raise SourceError("provider rejected lookup")
+    online = sum(row["url_status"] == "online" for row in result["urls"])
+    return Finding(400 if online else 0, f"URLhaus {online} online")
+
+
+def shodan(ip):
+    try:
+        result = request(query(f"https://api.shodan.io/shodan/host/{ip}",
+                               key=key("shdapi", "SHODAN_API_KEY")))
+    except HTTPFailure as exc:
+        if exc.status == 404:
+            return Finding(evidence="Shodan unlisted")
+        raise
+    if parse_ip(result["ip_str"]) != ip:
+        raise SourceError("address mismatch")
+    tags = {tag.lower() for tag in result.get("tags", [])}
+    flags = tuple(label for tag, label in (("vpn", "VPN"), ("tor", "Tor")) if tag in tags)
+    return Finding(flags=flags, country=result.get("country_code", ""),
+                   network=result.get("org", ""), hostnames=tuple(result.get("hostnames", [])))
+
+
+def azure(ip):
+    result = request(query("https://www.azurespeed.com/api/ipAddress", ipOrDomain=ip))
+    if not isinstance(result, list):
+        raise SourceError("unexpected response")
+    if any(ipaddress.ip_address(ip) in ipaddress.ip_network(row["ipAddressPrefix"])
+           for row in result):
+        return Finding(flags=("Azure",))
+    return Finding()
+
+
+def run_feed(name, url, ips):
+    try:
+        feed = request(url, text=True)
+        members = set()
+        for line in feed.splitlines():
+            fields = line.strip().split()
+            if fields and re.fullmatch(r"[a-fA-F0-9.:]+", fields[0]):
+                address = parse_ip(fields[0])
+                if address:
+                    members.add(address)
+        if not members:
+            raise SourceError("empty or invalid feed")
+    except SourceError as exc:
+        return {ip: str(exc) for ip in ips}
+    return {ip: Finding(500, name) if ip in members else Finding() for ip in ips}
+
+
+def run_provider(name, lookup, ips):
+    findings = {}
+    vt_key = next_time = None
+    for ip in ips:
+        try:
+            if name == "CrowdSec" and findings:
+                # The enrichment endpoint can reject back-to-back requests.
+                time.sleep(2)
+            if name == "VirusTotal":
+                vt_key = vt_key or key("vtapi", "vtapi2")
+                if next_time is not None:
+                    time.sleep(max(0, next_time - time.monotonic()))
+                # Space lookups within the public limit of four per minute.
+                next_time = time.monotonic() + 16
+                try:
+                    findings[ip] = lookup(ip, vt_key)
+                except HTTPFailure as exc:
+                    alternate = os.getenv("vtapi2")
+                    if exc.status == 429 and alternate and alternate != vt_key:
+                        vt_key = alternate
+                        next_time = time.monotonic() + 16
+                        findings[ip] = lookup(ip, vt_key)
+                    else:
+                        raise
+            else:
+                findings[ip] = lookup(ip)
+        except SourceError as exc:
+            findings[ip] = str(exc)
+            # Back off for this run when the provider rejects further requests.
+            if isinstance(exc, HTTPFailure) and exc.status in {401, 403, 429}:
+                return {address: findings.get(address, str(exc)) for address in ips}
+        except (AttributeError, KeyError, TypeError, ValueError):
+            findings[ip] = "unexpected response"
+    return findings
+
+
+PROVIDERS = {
+    "IPinfo": ipinfo, "IPQualityScore": ipqualityscore, "ProxyCheck": proxycheck,
+    "ipapi.is": ipapi, "AbuseIPDB": abuseipdb, "VirusTotal": virustotal, "OTX": otx,
+    "Kaspersky": kaspersky, "CrowdSec": crowdsec, "ThreatFox": threatfox,
+    "Hybrid Analysis": hybrid, "URLhaus": urlhaus, "Shodan": shodan, "AzureSpeed": azure,
+}
+FEEDS = {
+    "IPsum": "https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt",
+    "Binary Defense": "https://binarydefense.com/banlist.txt",
+}
+REPUTATION = {"AbuseIPDB", "VirusTotal", "OTX", "Kaspersky", "CrowdSec", "ThreatFox",
+              "Hybrid Analysis", "URLhaus", "IPsum", "Binary Defense", "IPQualityScore"}
+
+
+def parse_ip(value, allow_port=True):
+    try:
+        if "%" in value:
+            return None
+        address = ipaddress.ip_address(value)
+        return str(getattr(address, "ipv4_mapped", None) or address)
+    except ValueError:
+        if allow_port:
+            match = re.fullmatch(r"(\d+\.\d+\.\d+\.\d+):\d+", value)
+            if match:
+                return parse_ip(match[1], allow_port=False)
+        return None
+
+
+def resolve(target):
+    target = target.strip()
+    address = parse_ip(target.strip("[]"))
+    if address:
+        return address
+    if re.fullmatch(r"[\d.]+", target):
+        raise ValueError(f"Invalid IP address: {target}")
+    host = urlsplit(target if "://" in target else "//" + target).hostname
+    address = parse_ip(host) if host else None
+    if address:
+        return address
+    if not host or not re.fullmatch(r"[a-zA-Z0-9_.-]+", host):
+        raise ValueError(f"Invalid IP, hostname or URL: {target}")
+    addresses = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    return next((row[4][0] for row in addresses if row[0] == socket.AF_INET), addresses[0][4][0])
+
+
+def read_list(path):
+    addresses = {}
+    with open(path, encoding="utf-8-sig") as source:
+        for line in source:
+            line = line.partition("#")[0]
+            for token in re.findall(r"[\w.:%-]+", line):
+                address = parse_ip(token[:-1] if token.endswith(".") else token)
+                if address:
+                    addresses[address] = None
+    return list(addresses)
+
+
+def public(ip):
+    address = ipaddress.ip_address(ip)
+    return address.is_global and not address.is_multicast
+
+
+def clean(value):
+    return "".join(char for char in str(value or "") if char.isprintable())
+
+
+def color(value, code):
+    if sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.getenv("TERM") != "dumb":
+        return f"\033[{code}m{value}\033[0m"
+    return value
+
+
+@dataclass
+class Report:
+    ip: str
+    results: dict = field(default_factory=dict)
+
+    @property
+    def score(self):
+        return sum(item.points for item in self.results.values() if isinstance(item, Finding))
+
+    def render(self, width, verbose, single):
+        if not self.results:
+            print(f"{self.ip:<{width}} {'—':>5}  Non-public IP")
+            return
+        findings = [item for item in self.results.values() if isinstance(item, Finding)]
+        coverage = f"{len(findings)}/{len(self.results)}"
+        reputation = {name for name in REPUTATION
+                      if isinstance(self.results.get(name), Finding)}
+        if self.score >= 600:
+            state, tone = "High signals", "1;31"
+        elif self.score >= 200:
+            state, tone = "Elevated", "1;33"
+        elif self.score:
+            state, tone = "Low signals", "33"
+        elif reputation == REPUTATION:
+            state, tone = "No hits", "32"
+        else:
+            state, tone = "Inconclusive", "33"
+        shown_score = str(self.score) if reputation else "—"
+        country = next((clean(item.country) for item in findings if item.country), "—")
+        network = next((clean(item.network) for item in findings if item.network), "")
+        flags = ", ".join(sorted({flag for item in findings for flag in item.flags}))
+        context = " · ".join(filter(None, (country, network, flags)))
+        print(f"{self.ip:<{width}} {shown_score:>5}  {color(f'{state:<13}', tone)} "
+              f"{coverage:>7}  {color(context, '36')}")
+        evidence = [clean(item.evidence) for item in findings
+                    if item.evidence and (item.points or verbose)]
+        if evidence:
+            print("  " + " · ".join(evidence))
+        hosts = next((item.hostnames for item in findings if item.hostnames), ())
+        if hosts and (verbose or single):
+            print("  Shodan hostnames " + ", ".join(clean(host) for host in hosts))
+
+
+def main():
+    parser = argparse.ArgumentParser(prog=Path(sys.argv[1]).name,
+                                     description="Enrich IPs with reputation and infrastructure data.")
+    parser.add_argument("target", nargs="?", help="IP address, hostname, URL or file hash")
+    parser.add_argument("-l", "--list", metavar="FILE", help="read IPv4 and IPv6 addresses from a file")
+    parser.add_argument("-v", "--verbose", action="store_true", help="include zero-hit results and hostnames")
+    args = parser.parse_args(sys.argv[2:])
+    if args.target is None and args.list is None:
+        parser.print_help()
+        return 0
+    if args.target is not None and args.list is not None:
+        parser.error("provide a target or -l FILE")
+    if args.target and re.fullmatch(r"(?:[\da-fA-F]{32}|[\da-fA-F]{40}|[\da-fA-F]{64})", args.target):
+        script = Path(sys.argv[1]).resolve().with_name("mal.sh")
+        if script.is_file():
+            os.execv("/bin/bash", ["bash", str(script), args.target])
+        parser.error("mal.sh is missing")
+    try:
+        ips = read_list(args.list) if args.list is not None else [resolve(args.target)]
+    except (OSError, ValueError) as exc:
+        parser.error(clean(exc))
+    if not ips:
+        parser.error("list contains no valid IP addresses")
+
+    reports = {ip: Report(ip) for ip in ips}
+    public_ips = [ip for ip in ips if public(ip)]
+    if public_ips:
+        if args.list and sys.stderr.isatty():
+            print(f"Looking up {len(public_ips)} public IPs. VirusTotal requests are paced.",
+                  file=sys.stderr)
+        results = {}
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            jobs = {pool.submit(run_provider, name, lookup, public_ips): name
+                    for name, lookup in PROVIDERS.items()}
+            jobs.update({pool.submit(run_feed, name, url, public_ips): name
+                         for name, url in FEEDS.items()})
+            for job in as_completed(jobs):
+                results[jobs[job]] = job.result()
+        for ip in public_ips:
+            reports[ip].results = {name: results[name][ip]
+                                   for name in (*PROVIDERS, *FEEDS)}
+
+    width = max(15, max(map(len, ips)))
+    header = f"{'IP address':<{width}} {'Score':>5}  {'Assessment':<13} {'Sources':>7}  Network"
+    print(color(header, "1;36"))
+    for report in sorted(reports.values(), key=lambda item: -item.score):
+        report.render(width, args.verbose, args.list is None)
+
+    missing = {}
+    for report in reports.values():
+        for name, item in report.results.items():
+            if isinstance(item, str):
+                missing.setdefault((name, item), []).append(report.ip)
+    if missing:
+        print(color("Source gaps", "1;33"))
+        for (name, reason), affected in missing.items():
+            scope = f" ({len(affected)}/{len(public_ips)} IPs)" if args.list else ""
+            detail = f" [{', '.join(affected)}]" if args.verbose and args.list else ""
+            print(f"  {name}: {reason}{scope}{detail}")
+    return int(bool(public_ips) and not any(
+        isinstance(result, Finding) for report in reports.values() for result in report.results.values()
+    ))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+PY
