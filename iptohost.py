@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
@@ -670,8 +671,9 @@ def run(args: argparse.Namespace) -> int:
     keys = collect_keys(args.keyfile)
     ips: List[str] = []
     
-    if args.ip:
-        ips.append(args.ip)
+    target_ip = args.ip or args.target_ip
+    if target_ip:
+        ips.append(target_ip)
     if args.file:
         p = Path(args.file)
         if p.exists():
@@ -726,7 +728,9 @@ def run(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Find distinct current + historical hostnames related to an IP.")
-    p.add_argument("-ip", "--ip", help="Target IPv4/IPv6 address")
+    single_ip = p.add_mutually_exclusive_group()
+    single_ip.add_argument("target_ip", nargs="?", help="Target IPv4/IPv6 address")
+    single_ip.add_argument("-ip", "--ip", help="Target IPv4/IPv6 address")
     p.add_argument("-f", "--file", help="File containing list of IPs")
     p.add_argument("-r", "--range", help="CIDR range (e.g. 1.1.1.0/24)")
     p.add_argument("--keyfile", help="Path to key file")
